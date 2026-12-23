@@ -9,7 +9,8 @@ import struct
 import cuenta
 import estado
 
-LLAVES_OMISION = {"BAILE": "0"}
+LLAVES_OMISION = {"BAILE": "0", "CLUB_PUNTOS": "0"}
+ESPERA_FRASE = 3.0        # s desde el primer reporte de una frase: el que falta queda con 0 (ELECCION nuestra)
 # 20-nov: el canal de las salas del Club (u8 del FF1F5 y canal del FF1F6 que manda el cliente, MEDIDO con dos copias)
 CANAL_CLUB = 13
 
@@ -100,6 +101,18 @@ def cmd_edit_club_music(con, seq, cuerpo):
     return True
 
 
+def _chart_base(sid):
+    """El chart normal que CLUB_CHARTS asigna a esa cancion del Club, o None."""
+    import json
+    import captura
+    ruta = os.environ.get("CLUB_CHARTS")
+    if not ruta:
+        return None
+    with open(ruta, encoding="utf-8") as f:
+        normal = json.load(f).get(str(sid))
+    return captura.chart(int(normal)) if normal is not None else None
+
+
 def notas_club(sid):
     """20-nov: cuerpo del S2C FF57 para un id del Club (bit 0x4000), o None.
 
@@ -111,13 +124,19 @@ def notas_club(sid):
 
     Llave de DIAGNOSTICO CLUB_NOTAS=<carpeta>: manda los *.dat de esa carpeta (fuera de git; p.ej. los del tutorial)
     como notas de CUALQUIER id del Club. INVENTADO: las notas reales de cada cancion del Club NO CONSTAN (las da el
-    servidor oficial; no hay grabacion)."""
+    servidor oficial; no hay grabacion).
+    CLUB_NOTAS=generar -> frases GENERADAS por notas_baile.py. CLUB_CHARTS=<json {"id del Club": id del chart normal}>
+    dice de que chart sale cada una; sin esa entrada, las posiciones van al azar (siempre las mismas por cancion)."""
     import glob
     import hashlib
     carpeta = os.environ.get("CLUB_NOTAS")
     if not activo() or not carpeta or not (sid & 0x4000):
         return None
-    trozos = [open(p, "rb").read() for p in sorted(glob.glob(os.path.join(carpeta, "*.dat")))]
+    if carpeta == "generar":
+        import notas_baile
+        trozos = notas_baile.trozos(sid, _chart_base(sid))
+    else:
+        trozos = [open(p, "rb").read() for p in sorted(glob.glob(os.path.join(carpeta, "*.dat")))]
     if not trozos:
         return None
     datos = struct.pack("<H", len(trozos)) + b"".join(struct.pack("<I", len(t)) + t for t in trozos)
@@ -137,7 +156,105 @@ def cmd_club_nota_ok(con, seq, cuerpo):
     return True
 
 
+# ---------- puntos, baile y tabla final (llave CLUB_PUNTOS=1, ademas de BAILE=1) ----------
+# LEIDO en el cliente ALL Star y MEDIDO ahi con una cancion entera (un jugador); en el de Steam NO CONSTA.
+# Al terminar cada frase el cliente manda FF7E (sus puntos) y FFEF `01 <frase>`, y no pasa a la frase siguiente hasta
+# recibir el FFEF de vuelta: sin el se queda en la frase 0, con 0 puntos, en nivel 1 y sin bailar.
+
+def _partida(con):
+    """(sala, partida) si `con` esta jugando en una sala del Club con la llave prendida; si no, (None, None)."""
+    if not activo() or os.environ.get("CLUB_PUNTOS", LLAVES_OMISION["CLUB_PUNTOS"]) != "1":
+        return None, None
+    import carrera
+    sala = carrera.sala_de(con)
+    if sala is None or sala.canal != CANAL_CLUB or sala.carrera is None:
+        return None, None
+    return sala, sala.carrera.setdefault("baile", {"frases": {}, "cerradas": set(), "jugadores": {}})
+
+
+def cmd_fin_frase(con, seq, cuerpo):
+    """C2S FF7E SendEndPhrase (15 B): [u8 frase][u8 acierto 0..100][u8 nivel][u16][float puntos][u8][u16][3 x u8].
+    Solo se guarda: lo reparte el FFEF, que el cliente manda pegado a este."""
+    sala, partida = _partida(con)
+    if sala is None or len(cuerpo) != 15:
+        return False
+    frase, acierto = cuerpo[0], min(cuerpo[1], 100)
+    puntos = struct.unpack_from("<f", cuerpo, 5)[0]
+    puntos = int(puntos) if 0 <= puntos <= 0xFFFF else 0          # un NaN tampoco pasa
+    if frase not in partida["cerradas"]:
+        partida["frases"].setdefault(frase, {})[id(con)] = (puntos, acierto)
+    return True
+
+
+def cmd_aplicar_frase(con, seq, cuerpo):
+    """C2S FFEF `01 <frase>`: este jugador termino la frase. Con todos (o a los ESPERA_FRASE s) se reparte."""
+    sala, partida = _partida(con)
+    if sala is None or len(cuerpo) != 2 or cuerpo[0] != 1:
+        return False
+    frase = cuerpo[1]
+    if frase in partida["cerradas"]:
+        return True
+    llegaron = partida["frases"].setdefault(frase, {})
+    llegaron.setdefault(id(con), (0, 0))
+    if all(id(c) in llegaron for c in sala.asientos.values()):
+        cerrar_frase(sala.numero, sala.carrera["magic"], frase)
+    elif not partida.get("reloj") == frase:
+        partida["reloj"] = frase
+        estado.mas_tarde(ESPERA_FRASE, "baile.cerrar_frase", sala.numero, sala.carrera["magic"], frase)
+    return True
+
+
+def cerrar_frase(numero, magic, frase):
+    """Reparte la frase a la sala. S2C FF7E [frase][asiento del mejor][6 x (u32, u32, u8), que el cliente no usa]; un S2C
+    FFEF `02` por jugador: [2][frase][asiento][u16 puntos][u16 extra][u16][u8 acierto]; y el FFEF `01 <frase>`, que la
+    aplica: suma, sube el nivel, hace bailar (acierto 0 = gesto de fallo) y pasa a la frase siguiente."""
+    sala = estado.SALAS.get(numero)
+    car = sala.carrera if sala is not None else None
+    if car is None or car["magic"] != magic or frase in car["baile"]["cerradas"]:
+        return                                                     # reloj viejo, o ya se repartio
+    partida = car["baile"]
+    partida["cerradas"].add(frase)
+    llegaron = partida["frases"].pop(frase, {})
+    filas = []
+    for a, c in sorted(sala.asientos.items()):
+        puntos, acierto = llegaron.get(id(c), (0, 0))
+        filas.append((a, puntos, acierto))
+        j = partida["jugadores"].setdefault(id(c), {"puntos": 0, "combo": 0, "combo_max": 0, "aciertos": []})
+        j["puntos"] += puntos
+        j["combo"] = j["combo"] + 1 if acierto else 0
+        j["combo_max"] = max(j["combo_max"], j["combo"])
+        j["aciertos"].append(acierto)
+    if not filas:
+        return
+    mejor = max(filas, key=lambda f: f[1])[0]
+    for c in sala.asientos.values():
+        c.mandar_interno(0x7E, 0, bytes([frase, mejor]) + bytes(54))
+        for a, puntos, acierto in filas:
+            c.mandar_interno(0xEF, 0, struct.pack("<BBBHHHB", 2, frase, a, puntos, 0, 0, acierto))
+        c.mandar_interno(0xEF, 0, bytes([1, frase]))
+    anotar("   S2C FFEF frase %d de la sala %d: %s" % (frase, numero, filas))
+
+
+def tabla_final(sala):
+    """Cuerpo del S2C FF84, la tabla de resultados propia del Club, o None. Va antes del FF28, que solo no la llena.
+    [u8 filas] filas x [u8 asiento][u32 exp][u32 monedas][3 x u32][u32 acierto %][u32 combo][u32 exp total][u8][u32]
+    [u8 bonos = 0] + [u8]. Combo = la racha mas larga de frases acertadas. Exp y monedas van en 0: NO CONSTAN."""
+    if not sala.asientos or _partida(next(iter(sala.asientos.values())))[0] is None:
+        return None
+    partida = sala.carrera["baile"]
+    vacio = {"puntos": 0, "combo_max": 0, "aciertos": []}
+    filas = [(a, partida["jugadores"].get(id(c), vacio)) for a, c in sorted(sala.asientos.items())]
+    filas.sort(key=lambda f: -f[1]["puntos"])
+    cuerpo = bytes([len(filas)])
+    for a, j in filas:
+        media = sum(j["aciertos"]) // len(j["aciertos"]) if j["aciertos"] else 0
+        cuerpo += struct.pack("<B8IBIB", a, 0, 0, 0, 0, 0, media, j["combo_max"], 0, 0, 0, 0)
+    return cuerpo + bytes(1)
+
+
 MANEJADORES = {
+    0x7E: cmd_fin_frase,
+    0xEF: cmd_aplicar_frase,
     0xE7: cmd_tutorial,
     0x83: cmd_edit_club_music,
     0xE9: cmd_club_nota_ok,

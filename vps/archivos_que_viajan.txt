@@ -26,6 +26,7 @@ servidor/login.py
 servidor/manejadores.py
 servidor/misiones.py
 servidor/neutro.py
+servidor/notas_baile.py
 servidor/pase.py
 servidor/practica.py
 servidor/progresion.py

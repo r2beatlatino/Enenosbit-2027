@@ -463,9 +463,13 @@ def mandar_cartel(numero, motivo):
             b0 = min(llegada, key=lambda eq: llegada[eq])
     reservados = neutro.reservados_cartel() if not os.path.exists(ajustes.RUTA_CARTEL) else b""
     cuerpo = bytes([b0, 0, len(filas)]) + b"".join(partes) + reservados + grado + b"\x00\x64"
+    import baile
+    tabla = baile.tabla_final(sala)               # ficha 178: el Club tiene su propia tabla (llaves BAILE y CLUB_PUNTOS)
     for c in salas.jugadores(sala):
         if not car.get("ff27"):
             c.mandar_interno(0x27, 0, b"\x00")      # FF27 CmdTimeOver, una vez antes del cartel (nota 09 §3)
+        if tabla is not None:
+            c.mandar_interno(0x84, 0, tabla)
         c.mandar_interno(0x28, 0, cuerpo)
     anotar("   S2C FF27 + FF28 CARTEL a %d (sala %d, %s): puestos %s" % (len(sala.asientos), numero, motivo, puesto))
     try:
